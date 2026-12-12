@@ -2,6 +2,7 @@ import { expand } from 'brace-expansion'
 import { Matcher, type Form } from '@isaacs/nonrecursive-glob-match'
 import { assertValidPattern } from './assert-valid-pattern.js'
 import { escape } from './escape.js'
+import { resolveDotPath, type RuleSetOptions } from './ruleset.js'
 import { unescape } from './unescape.js'
 
 const DEFAULT_BRACE_EXPAND_MAX = 100_000
@@ -131,9 +132,13 @@ export interface MinimatchOptions {
 
 export const minimatch = (
   p: string,
-  pattern: string,
+  pattern: string | readonly string[],
   options?: MinimatchOptions,
 ) => {
+  if (Array.isArray(pattern)) {
+    return cachedRuleSet(pattern, options).match(p)
+  }
+  pattern = pattern as string
   assertValidPattern(pattern)
 
   // shortcut: comments match nothing.
@@ -364,6 +369,34 @@ const cachedMinimatch = (pattern: string, options?: MinimatchOptions) => {
   return mm
 }
 
+// Ordered rule sets compiled from an array that a caller reuses, such
+// as a packer's rule list. The cache is bounded per list, so a long
+// list can not keep an unbounded number of compiled sets alive.
+const ruleSetCache = new WeakMap<
+  readonly string[],
+  Map<string, RuleSet>
+>()
+const cachedRuleSet = (
+  rules: readonly string[],
+  options: RuleSetOptions = {},
+) => {
+  let byOptions = ruleSetCache.get(rules)
+  if (!byOptions) {
+    ruleSetCache.set(rules, (byOptions = new Map()))
+  }
+  const key = jsonKey(options)
+  let rs = byOptions.get(key)
+  if (rs) return rs
+  if (byOptions.size >= 16) {
+    // drop the oldest options for this same rule list
+    const first = byOptions.keys().next().value
+    if (first !== undefined) byOptions.delete(first)
+  }
+  rs = new RuleSet(rules, options)
+  byOptions.set(key, rs)
+  return rs
+}
+
 const defaultPlatform: Platform = (
   typeof process === 'object' && process ?
     process.env?.__MINIMATCH_TESTING_PLATFORM__ || process.platform
@@ -384,11 +417,26 @@ minimatch.sep = sep
 export const GLOBSTAR = Symbol('globstar **')
 minimatch.GLOBSTAR = GLOBSTAR
 
-export const filter = (pattern: string, options?: MinimatchOptions) => {
+export const filter = (
+  pattern: string | readonly string[],
+  options?: RuleSetOptions,
+) => {
+  if (Array.isArray(pattern)) {
+    const rs = cachedRuleSet(pattern, options)
+    return (p: string) => rs.match(p)
+  }
+  const pat = pattern as string
   let mm: Minimatch | undefined
-  return (p: string) => (mm ??= cachedMinimatch(pattern, options)).match(p)
+  return (p: string) => (mm ??= cachedMinimatch(pat, options)).match(p)
 }
 minimatch.filter = filter
+
+/** Compile an ordered set of rules for repeated path matching. */
+export const ruleset = (
+  patterns: readonly string[],
+  options?: RuleSetOptions,
+) => new RuleSet(patterns, options)
+minimatch.ruleset = ruleset
 
 const ext = (a: MinimatchOptions, b: MinimatchOptions = {}) =>
   Object.assign({}, a, b)
@@ -400,8 +448,11 @@ export const defaults = (def: MinimatchOptions): typeof minimatch => {
 
   const orig = minimatch
 
-  const m = (p: string, pattern: string, options: MinimatchOptions = {}) =>
-    orig(p, pattern, ext(def, options))
+  const m = (
+    p: string,
+    pattern: string | readonly string[],
+    options: MinimatchOptions = {},
+  ) => orig(p, pattern, ext(def, options))
 
   return Object.assign(m, {
     Minimatch: class Minimatch extends orig.Minimatch {
@@ -429,8 +480,20 @@ export const defaults = (def: MinimatchOptions): typeof minimatch => {
       > = {},
     ) => orig.escape(s, ext(def, options)),
 
-    filter: (pattern: string, options: MinimatchOptions = {}) =>
+    filter: (pattern: string | readonly string[], options: RuleSetOptions = {}) =>
       orig.filter(pattern, ext(def, options)),
+
+    ruleset: (patterns: readonly string[], options: RuleSetOptions = {}) =>
+      orig.ruleset(patterns, ext(def, options)),
+
+    RuleSet: class RuleSet extends orig.RuleSet {
+      constructor(
+        patterns: readonly string[],
+        options: RuleSetOptions = {},
+      ) {
+        super(patterns, ext(def, options))
+      }
+    },
 
     defaults: (options: MinimatchOptions) =>
       orig.defaults(ext(def, options)),
@@ -440,9 +503,11 @@ export const defaults = (def: MinimatchOptions): typeof minimatch => {
 
     match: (
       list: string[],
-      pattern: string,
-      options: MinimatchOptions = {},
+      pattern: string | readonly string[],
+      options: RuleSetOptions = {},
     ) => orig.match(list, pattern, ext(def, options)),
+
+    resolveDotPath: orig.resolveDotPath,
 
     sep: orig.sep,
     GLOBSTAR: GLOBSTAR as typeof GLOBSTAR,
@@ -524,13 +589,22 @@ const inRepeatOrNegExt = (portion: string, mark: string): boolean => {
 
 export const match = (
   list: string[],
-  pattern: string,
-  options: MinimatchOptions = {},
+  pattern: string | readonly string[],
+  options: RuleSetOptions = {},
 ) => {
-  const mm = new Minimatch(pattern, options)
+  if (Array.isArray(pattern)) {
+    const rs = cachedRuleSet(pattern, options)
+    list = list.filter(f => rs.match(f))
+    if (options.nonull && !list.length) {
+      list.push(...pattern)
+    }
+    return list
+  }
+  const pat = pattern as string
+  const mm = new Minimatch(pat, options)
   list = list.filter(f => mm.match(f))
   if (mm.options.nonull && !list.length) {
-    list.push(pattern)
+    list.push(pat)
   }
   return list
 }
@@ -675,13 +749,11 @@ export type SplitPath = {
   preserveMultipleSlashes: boolean
   normalize: Form | undefined
   parts: string[]
+  // true if parts has a `.`, `..` or empty portion, found while the
+  // path is split, so the resolve step does not scan the parts again
+  hasDots: boolean
   resolved?: string[]
 }
-
-// The last path that Minimatch#match checked before splitting it. If
-// the same path is checked again, it is being tested against many
-// patterns, so it is split and the parts are kept for the others.
-let lastChecked: string | undefined
 
 export type ParseReturnFiltered = string | Matcher | typeof GLOBSTAR
 
@@ -714,6 +786,15 @@ const endIndex = (
   : -1
 
 const isDots = (p: string) => p === '.' || p === '..'
+
+// true if a split path has a portion that resolving would remove or
+// rewrite: a `.`, a `..`, or an empty portion from a doubled slash.
+const splitHasDots = (parts: string[]) => {
+  for (const p of parts) {
+    if (p === '' || p === '.' || p === '..') return true
+  }
+  return false
+}
 
 // a Windows drive letter portion, like `c:`
 const isDrive = (p: ParseReturn | undefined) =>
@@ -850,6 +931,24 @@ export class Minimatch {
   // portions, of each row before it is split. See #canMatch.
   #endCheck: boolean
   #literalCheck: boolean
+  // the last path that this Minimatch checked before splitting it.
+  // Each pattern keeps its own, so that a path tested against many
+  // patterns in a row gets the cheap check of every one of them,
+  // and only the paths that may match are split. The parts of a
+  // split path are still shared through lastSplit.
+  #lastChecked: string | undefined
+  // true if a portion of the pattern, before preprocessing, is a `.`
+  // or `..`. When it is, the tested path is resolved the same way, so
+  // a generated path that backtracks into lib/ can match.
+  #patternHasDots = false
+  // The cap on the cells made by a `**/..` split. The level 2 fs-walk
+  // split uses the fixed large limit; the level 1 dot split overrides
+  // it with a small one so its row count stays bounded.
+  #firstPhaseCellCap = 1_000_000
+  // true if a tested path has its `.` and `..` portions resolved
+  // before matching. Precomputed once, so the hot match() path reads
+  // one flag instead of testing the level and the pattern shape.
+  #resolveFileDots = false
   // level 2 resolves `.` and `..` portions in the path
   #level2: boolean
   // the unicode normalization form, if any
@@ -869,6 +968,9 @@ export class Minimatch {
   #rangeMark?: string
   // the GlobstarParts of each pattern row, by start index and partial
   #globstarParts = new WeakMap<ParseReturn[], GlobstarParts[]>()
+  // the common case of #globstarParts: the whole row, not a partial
+  // match, looked up without the key math and the array of starts
+  #globstarPartsZero = new WeakMap<ParseReturn[], GlobstarParts>()
 
   constructor(pattern: string, options: MinimatchOptions = {}) {
     assertValidPattern(pattern)
@@ -1029,7 +1131,11 @@ export class Minimatch {
     // and deduped.  There are some perf-killing patterns that can cause
     // problems with a glob walk, but we can simplify them down a bit.
     const rawGlobParts = this.globSet.map(s => this.#slashSplit(s))
+    this.#patternHasDots = rawGlobParts.some(parts =>
+      parts.some(p => p === '.' || p === '..'),
+    )
     this.globParts = this.preprocess(rawGlobParts)
+    this.#resolveFileDots = this.#level2 || this.#patternHasDots
 
     // glob --> Matchers
     this.#pending = true
@@ -1224,6 +1330,15 @@ export class Minimatch {
     } else if (optimizationLevel >= 1) {
       // just basic optimizations to remove some .. parts
       globParts = this.levelOneOptimize(globParts)
+      // A pattern with a `.` or `..` portion has to resolve the same
+      // portions in a tested path. The level 1 row leaves a `**/..`
+      // in place, where it can never match a path that backtracks.
+      // Split that row the same way level 2 does, under a small bound
+      // so the number of rows can not explode the way an fs walk can.
+      // If the bound is reached, keep the single level 1 row.
+      if (this.#patternHasDots) {
+        globParts = this.#levelOneDotSplit(globParts)
+      }
     } else {
       // just collapse multiple ** portions into one
       globParts = this.adjascentGlobstarOptimize(globParts)
@@ -1276,6 +1391,29 @@ export class Minimatch {
       }, [])
       return parts.length === 0 ? [''] : parts
     })
+  }
+
+  // Resolve the `**/..` portions of a level 1 row, under a bound that
+  // keeps the number of rows small, unlike the fs-walk split. The
+  // first-phase split is the correct two-branch split, so it is reused
+  // with its cell counter capped. Past the cap the original single row
+  // is returned, which still matches paths that do not backtrack.
+  #levelOneDotSplit(globParts: string[][]) {
+    // a handful of rows is enough for real backtracking patterns
+    const maxCells = 4_096
+    const before = this.#firstPhaseCellCap
+    this.#firstPhaseCellCap = maxCells
+    try {
+      return this.firstPhasePreProcess(
+        globParts.map(parts => [...parts]),
+      )
+    } catch (er) {
+      if (er instanceof RangeError) return globParts
+      // ubq: not measured: firstPhasePreProcess only throws RangeError
+      throw er
+    } finally {
+      this.#firstPhaseCellCap = before
+    }
   }
 
   // Check the path against each row before it is split. 'no' if no
@@ -1482,12 +1620,20 @@ export class Minimatch {
       preserveMultipleSlashes,
       normalize,
       parts,
+      hasDots: splitHasDots(parts),
     }
     return lastSplit
   }
 
   // resolve `.` and `..` portions of a path, for level 2
   #levelTwoFileOptimize(file: string[]) {
+    // the common case: no dot portion, so the parts are already
+    // resolved. match() only calls this when the split says it has
+    // one, but preserveMultipleSlashes also keeps empty portions.
+    // ubq: not measured: guarded by the caller's hasDots check
+    if (!this.preserveMultipleSlashes && !splitHasDots(file)) {
+      return file
+    }
     // work on a copy, so that the cached parts do not change
     const parts = [...file]
     let didSomething: boolean = false
@@ -1558,7 +1704,7 @@ export class Minimatch {
     const braceExpandMax =
       limit(this.options.braceExpandMax) ?? DEFAULT_BRACE_EXPAND_MAX
     let splitCells = 0
-    const maxSplitCells = 1_000_000
+    const maxSplitCells = this.#firstPhaseCellCap
     let didSomething = false
     do {
       didSomething = false
@@ -1581,13 +1727,13 @@ export class Minimatch {
           const p = parts[gs + 2]
           const p2 = parts[gs + 3]
           if (next !== '..') continue
+          const solid = (x: unknown) => !!x && x !== '.' && x !== '..'
           if (
-            !p ||
-            p === '.' ||
-            p === '..' ||
-            !p2 ||
-            p2 === '.' ||
-            p2 === '..'
+            // the fs-walk split needs two solid portions, but a run of
+            // backtracks (`**/../..`) also has to split, or the row can
+            // never match anything.
+            !(solid(p) && solid(p2)) &&
+            !(p === '.' || p === '..')
           ) {
             continue
           }
@@ -1923,6 +2069,15 @@ export class Minimatch {
     partial: boolean,
     patternIndex: number,
   ): GlobstarParts {
+    // most calls start the whole row without a partial match, so keep
+    // that split in a direct slot instead of looking it up in the map
+    if (patternIndex === 0 && !partial) {
+      const cached = this.#globstarPartsZero.get(pattern)
+      if (cached) return cached
+      const made = this.#makeGlobstarParts(pattern, partial, patternIndex)
+      this.#globstarPartsZero.set(pattern, made)
+      return made
+    }
     let byStart = this.#globstarParts.get(pattern)
     if (!byStart) {
       byStart = []
@@ -1931,6 +2086,16 @@ export class Minimatch {
     const key = patternIndex * 2 + (partial ? 1 : 0)
     const found = byStart[key]
     if (found) return found
+    const made = this.#makeGlobstarParts(pattern, partial, patternIndex)
+    byStart[key] = made
+    return made
+  }
+
+  #makeGlobstarParts(
+    pattern: ParseReturn[],
+    partial: boolean,
+    patternIndex: number,
+  ): GlobstarParts {
 
     const firstgs = pattern.indexOf(GLOBSTAR, patternIndex)
     const lastgs = pattern.lastIndexOf(GLOBSTAR)
@@ -1959,9 +2124,7 @@ export class Minimatch {
       b[1] = nonGsParts - (nonGsPartsSums[i] as number)
     })
 
-    const parts = { head, body, tail, segments }
-    byStart[key] = parts
-    return parts
+    return { head, body, tail, segments }
   }
 
   // return false for "nope, not matching"
@@ -2272,6 +2435,15 @@ export class Minimatch {
 
     const options = this.options
 
+    // A leading `./` in a path is the same directory, the way a
+    // manifest writer that prefixes every entry with `./` means it.
+    // Strip it so the path is matched as if it was given without it,
+    // while a bare `.`/`./` and a `.` or `..` in the middle of the
+    // path are left alone.
+    if (f.length > 2 && f.startsWith('./')) {
+      f = f.slice(2)
+    }
+
     // treat the test path as a set of pathparts. If it was not just
     // split or checked, check that it can match before splitting it.
     let split = this.#cachedSplit(f)
@@ -2282,9 +2454,9 @@ export class Minimatch {
         !partial &&
         !this.#form &&
         (this.#endCheck || this.#literalCheck) &&
-        lastChecked !== f
+        this.#lastChecked !== f
       ) {
-        lastChecked = f
+        this.#lastChecked = f
         const can = this.#canMatch(f)
         if (can === 'no') return options.flipNegate ? false : this.negate
         if (can === 'yes') return options.flipNegate ? true : !this.negate
@@ -2295,7 +2467,7 @@ export class Minimatch {
     // the parts after level 2 resolves them, kept for the next pattern
     // that tests the same path
     const resolved =
-      this.#level2 ?
+      this.#resolveFileDots && split.hasDots ?
         (split.resolved ??= this.#levelTwoFileOptimize(ff))
       : ff
 
@@ -2345,9 +2517,272 @@ export class Minimatch {
     return minimatch.defaults(def).Minimatch
   }
 }
+
+type CompiledRule = {
+  mm: Minimatch
+  // the rule started with `!`: a match excludes the path again
+  negate: boolean
+}
+
+// The literal suffix of a portion with magic, starting at its last
+// `.`, so it can be indexed by a path's extension. It is only a
+// candidate filter: a path that matches the pattern always has this
+// suffix, and a path that does not can still have it.
+const dotSuffix = (portion: string, noext: boolean): string | undefined => {
+  let lastMagic = -1
+  for (let i = 0; i < portion.length; i++) {
+    const c = portion.charAt(i)
+    if (c === '\\') {
+      i++
+    } else if (
+      c === '*' ||
+      c === '?' ||
+      c === '[' ||
+      c === ']' ||
+      c === ')' ||
+      c === '|' ||
+      (!noext &&
+        '+@!'.includes(c) &&
+        portion.charAt(i + 1) === '(')
+    ) {
+      lastMagic = i
+    }
+  }
+  const tail = portion.slice(lastMagic + 1)
+  const dot = tail.lastIndexOf('.')
+  return dot === -1 ? undefined : tail.slice(dot)
+}
+
+/**
+ * An ordered set of glob rules, tested against paths the way a
+ * packer collects resources: every rule is tried in turn, and the
+ * last rule that matches a path decides whether it is collected.
+ * A rule that starts with `!` excludes the path again, and a later
+ * rule can include it once more, so the rules can not be merged
+ * into a single pattern without changing the result.
+ *
+ * All of the rules are compiled with the same options, so one
+ * compiled set can be shared by every channel. With `nocase:true`
+ * the rules match strictly or loosely cased paths alike, and with
+ * `matchBase:true` a rule of `*.png` matches the basename of a path
+ * at any depth.
+ *
+ * ```js
+ * const rs = new RuleSet(
+ *   ['res/**', '!res/test/**', 'res/test/cases/**'],
+ *   { nocase: true, matchBase: true },
+ * )
+ * rs.match('./res/icon.png') // true: the leading ./ is resolved
+ * rs.match('res/test/data/x.bin') // false: excluded
+ * rs.match('res/test/cases/smoke.png') // true: included again
+ * ```
+ */
+export class RuleSet {
+  /** the rules the set was made from, in order */
+  readonly rules: readonly string[]
+  /** the options every rule was compiled with */
+  readonly options: RuleSetOptions
+
+  #entries: CompiledRule[] = []
+  // the entries that no literal portion indexes, so every path is
+  // tested against them
+  #always: number[] = []
+  // literal portion -> indices of the entries that contain it
+  #byLiteral = new Map<string, number[]>()
+  // a required literal suffix, such as `.png`, -> the entries that
+  // need it. This indexes patterns whose only literal part is inside
+  // a magic portion, so they do not have to be tested against every
+  // path.
+  #bySuffix = new Map<string, number[]>()
+  // false when an option makes the literal index unsound
+  #indexed: boolean
+  // literal portions are compared without case
+  #ci: boolean
+  #resolve: boolean
+  #defaultMatch: boolean
+  #isWindows = false
+  // scratch state for match(), reused so that matching a list of
+  // paths does not allocate: a generation-stamped set of the
+  // candidate entry indices, and the list of them
+  #stamp = 0
+  #candidateMark: number[] = []
+  #candidates: number[] = []
+
+  constructor(rules: readonly string[], options: RuleSetOptions = {}) {
+    this.rules = Object.freeze([...rules])
+    this.options = { ...options }
+    const {
+      nonegate,
+      noext,
+      nocase,
+      nocaseMagicOnly,
+      partial,
+      normalize,
+      preserveMultipleSlashes,
+    } = options
+    this.#ci = !!nocase && !nocaseMagicOnly
+    this.#resolve =
+      options.resolvePaths !== false && !preserveMultipleSlashes
+    this.#defaultMatch = !!options.defaultMatch
+    // a partial path may not yet show a literal portion of the
+    // pattern, and unicode normalization changes the portions that
+    // the index would compare, so both turn the index off
+    this.#indexed = !partial && !normalize
+
+    for (const rule of rules) {
+      let pattern = rule
+      let negate = false
+      if (!nonegate && pattern.charAt(0) === '!') {
+        negate = true
+        pattern = pattern.slice(1)
+      }
+      const mm = new Minimatch(pattern, options)
+      // a comment matches nothing, so it can not decide any path
+      if (mm.comment) continue
+      const index = this.#entries.length
+      this.#entries.push({ mm, negate })
+      if (mm.isWindows) this.#isWindows = true
+      if (!this.#indexed) {
+        this.#always.push(index)
+        continue
+      }
+      // the literal portions that every row of the pattern needs.
+      // A row with no literal portion can match any path, so the
+      // whole rule is tested against every path.
+      let keys: Set<string> | undefined
+      for (const row of mm.globParts) {
+        const rowKeys = new Set<string>()
+        for (const portion of row) {
+          const lit = literal(portion, !!noext)
+          if (lit !== undefined) {
+            rowKeys.add(
+              'E' + (this.#ci ? lit.toLowerCase() : lit),
+            )
+            continue
+          }
+          const suffix = dotSuffix(portion, !!noext)
+          if (suffix !== undefined) {
+            rowKeys.add(
+              'S' + (this.#ci ? suffix.toLowerCase() : suffix),
+            )
+          }
+        }
+        if (rowKeys.size === 0) {
+          keys = undefined
+          break
+        }
+        keys = keys ?? new Set()
+        for (const key of rowKeys) keys.add(key)
+      }
+      if (!keys) {
+        this.#always.push(index)
+      } else {
+        for (const key of keys) {
+          const map = key.charAt(0) === 'E' ? this.#byLiteral : this.#bySuffix
+          const mapKey = key.slice(1)
+          const list = map.get(mapKey)
+          if (list) list.push(index)
+          else map.set(mapKey, [index])
+        }
+      }
+    }
+    this.#candidateMark = this.#entries.map(() => -1)
+  }
+
+  // the portions of a path, as the literal index compares them
+  #pathPortions(f: string): string[] {
+    const parts = f.split('/')
+    if (!this.#ci) return parts
+    return parts.map(p => p.toLowerCase())
+  }
+
+  /**
+   * Test a path against the rules in order. The last rule that
+   * matches decides: the path is collected, unless that rule is a
+   * `!` rule. A path that no rule matches gives `defaultMatch`.
+   */
+  match(path: string): boolean {
+    let f = path
+    // the same split that match() does on Windows paths
+    if (this.#isWindows) f = f.split('\\').join('/')
+    if (this.#resolve) f = resolveDotPath(f)
+    const entries = this.#entries
+    if (
+      this.#indexed &&
+      (this.#byLiteral.size !== 0 || this.#bySuffix.size !== 0)
+    ) {
+      // the entries that share a literal portion with the path,
+      // collected once per entry, in descending rule order
+      const stamp = ++this.#stamp
+      const mark = this.#candidateMark
+      const candidates = this.#candidates
+      candidates.length = 0
+      const add = (list: number[] | undefined) => {
+        if (!list) return
+        for (const i of list) {
+          if (mark[i] !== stamp) {
+            mark[i] = stamp
+            candidates.push(i)
+          }
+        }
+      }
+      for (const portion of this.#pathPortions(f)) {
+        add(this.#byLiteral.get(portion))
+        const dot = portion.lastIndexOf('.')
+        if (dot !== -1) add(this.#bySuffix.get(portion.slice(dot)))
+      }
+      candidates.sort((a, b) => b - a)
+      // walk the candidates and the always entries together,
+      // highest rule index first, so the first hit is the last
+      // matching rule
+      const always = this.#always
+      let ci = 0
+      let ai = always.length - 1
+      for (;;) {
+        const fromCandidates = ci < candidates.length
+        const fromAlways = ai >= 0
+        if (!fromCandidates && !fromAlways) break
+        let i: number
+        if (
+          fromAlways &&
+          (!fromCandidates || always[ai]! > candidates[ci]!)
+        ) {
+          i = always[ai]!
+          ai--
+        } else {
+          i = candidates[ci]!
+          ci++
+        }
+        const e = entries[i]!
+        if (e.mm.match(f)) return !e.negate
+      }
+      return this.#defaultMatch
+    }
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i]!
+      if (e.mm.match(f)) return !e.negate
+    }
+    return this.#defaultMatch
+  }
+
+  /**
+   * The paths of `list` that the rule set collects, in the order
+   * they appear in the list.
+   */
+  filter(list: Iterable<string>): string[] {
+    const out: string[] = []
+    for (const p of list) if (this.match(p)) out.push(p)
+    return out
+  }
+}
+
 export { escape } from './escape.js'
 export { unescape } from './unescape.js'
+export { resolveDotPath }
+export type { RuleSetOptions }
 export type { Form }
 minimatch.Minimatch = Minimatch
 minimatch.escape = escape
 minimatch.unescape = unescape
+minimatch.RuleSet = RuleSet
+minimatch.resolveDotPath = resolveDotPath

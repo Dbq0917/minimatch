@@ -35,6 +35,7 @@
     "snap": "ubq --update",
     "format": "prettier --write .",
     "benchmark": "node benchmark/index.js",
+    "verify:pack": "bash task-verify/run-checks.sh",
     "typedoc": "typedoc --tsconfig .tshy/esm.json ./src/*.ts",
     "lint": "oxlint --fix src test",
     "postsnap": "npm run lint",
